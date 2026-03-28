@@ -88,7 +88,7 @@ seed_all(42424242)
 print("loading mimi")
 if args.mimi_weight is None:
     args.mimi_weight = hf_hub_download(args.hf_repo, loaders.MIMI_NAME)
-mimi = loaders.get_mimi(args.mimi_weight, args.device)
+mimi = loaders.get_mimi(args.mimi_weight, device=args.device)
 print("mimi loaded")
 
 
