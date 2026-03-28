@@ -94,6 +94,77 @@ class InferenceState:
         else:
             self.printer = RawPrinter()
 
+    # -----------------------------------------------------------------
+    # DEBUG HELPERS  (first N frames only)
+    # -----------------------------------------------------------------
+    _DEBUG_FRAMES = 4  # how many frames to inspect
+
+    def _debug_print_input(self, frame_idx: int, codes: torch.Tensor) -> None:
+        """Print the user-stream codes being fed into the LM this frame."""
+        c = codes[0].cpu()  # shape [8, 1] — batch 0 only
+        toks = c[:, 0].tolist()
+        print(f"\n{'='*62}")
+        print(f"  FRAME {frame_idx}  —  USER STREAM  (input to LM)")
+        print(f"{'='*62}")
+        print(f"  codes shape : {list(codes.shape)}  (batch x codebooks x 1)")
+        for cb, v in enumerate(toks):
+            print(f"  CB{cb:02d} : {v:5d}   ← user voice, range 0-2047")
+        print()
+
+    def _debug_print_output(self, frame_idx: int, tokens: torch.Tensor) -> None:
+        """Print LM output tokens AND the current LM cache state."""
+        t = tokens[0].cpu()  # shape [dep_q+1, 1] — batch 0
+        dep_q = self.lm_gen.lm_model.dep_q
+
+        print(f"  LM OUTPUT  (what the LM generated this frame)")
+        print(f"  {'Slot':<6} {'Stream':<22} {'Token':>6}  {'Meaning'}")
+        print(f"  {'-'*55}")
+        # slot 0  → text token
+        text_id = t[0, 0].item()
+        try:
+            word = self.text_tokenizer.id_to_piece(int(text_id)).replace("▁", " ")
+        except Exception:
+            word = "<unk>"
+        print(f"  {'[0]':<6} {'TEXT (inner monologue)':<22} {int(text_id):>6}  '{word}'")
+        # slots 1..dep_q → Moshi audio tokens
+        for cb in range(dep_q):
+            v = t[cb + 1, 0].item()
+            print(f"  {'['+str(cb+1)+']':<6} {'MOSHI audio CB'+str(cb):<22} {int(v):>6}  → Mimi decoder input")
+        print()
+
+        # LM cache state
+        state = self.lm_gen._streaming_state
+        if state is not None:
+            cache = state.cache[0].cpu()  # shape [num_codebooks, cache_T]
+            num_slots, CT = cache.shape
+            # show the last 4 written positions
+            offset = state.offset_cpu
+            show_t = min(4, offset)
+            start_t = max(0, offset - show_t)
+            print(f"  LM CACHE  (batch=0, showing t={start_t}..{offset-1} of {CT} slots)")
+            print(f"  {'Slot':<6} {'Role':<26} ", end="")
+            for t_idx in range(start_t, offset):
+                print(f"t={t_idx:<3}", end=" ")
+            print()
+            print(f"  {'-'*55}")
+
+            slot_labels = (
+                [(0, "TEXT (Moshi monologue)")]
+                + [(i + 1, f"MOSHI audio CB{i}") for i in range(dep_q)]
+                + [(dep_q + 1 + i, f"USER  audio CB{i}") for i in range(num_slots - dep_q - 1)]
+            )
+            for slot_idx, label in slot_labels:
+                if slot_idx >= num_slots:
+                    break
+                vals = cache[slot_idx, start_t:offset].tolist()
+                print(f"  {'['+str(slot_idx)+']':<6} {label:<26} ", end="")
+                for v in vals:
+                    marker = "*" if int(v) == -2 else " "  # -2 = ungenerated
+                    print(f"{int(v):>4}{marker} ", end="")
+                print()
+        print(f"{'='*62}\n")
+    # -----------------------------------------------------------------
+
     def run(self, in_pcms: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Returns a list of tupel `(text_tokens, audio_tokens)`"""
         out_pcms_per_item: list[list[torch.Tensor]] = [
@@ -117,6 +188,7 @@ class InferenceState:
         device = self.lm_gen.lm_model.device
         start_time = time.time()
         ntokens = 0
+        debug_frame = 0   # counts frames where tokens are actually returned
         first_frame = True
         if self.model_type == "stt":
             stt_config = self.checkpoint_info.stt_config
@@ -172,6 +244,13 @@ class InferenceState:
             if tokens is None:
                 continue
             assert tokens.shape[1] == self.lm_gen.lm_model.dep_q + 1
+
+            # ── DEBUG: print input + output + cache for first N frames ──
+            if debug_frame < self._DEBUG_FRAMES:
+                self._debug_print_input(debug_frame, codes)
+                self._debug_print_output(debug_frame, tokens)
+            debug_frame += 1
+            # ─────────────────────────────────────────────────────────────
             if self.lm_gen.lm_model.dep_q > 0:
                 out_pcm = self.mimi.decode(tokens[:, 1:]).cpu()
                 for b, (one_text, one_pcm) in enumerate(
